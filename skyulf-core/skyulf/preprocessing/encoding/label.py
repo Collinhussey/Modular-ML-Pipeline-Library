@@ -1,0 +1,288 @@
+"""Label Encoder node (Calculator + Applier)."""
+
+import logging
+from collections.abc import Mapping
+from typing import Any, cast
+
+import numpy as np
+from sklearn.preprocessing import LabelEncoder
+
+from ...core.meta.decorators import node_meta
+from ...registry import NodeRegistry
+from .._artifacts import LabelEncoderArtifact
+from .._schema import SkyulfSchema
+from ..base import BaseApplier, BaseCalculator, apply_method, fit_method
+from ..dispatcher import apply_dual_engine, fit_dual_engine
+
+logger = logging.getLogger(__name__)
+
+
+# -----------------------------------------------------------------------------
+# Apply
+# -----------------------------------------------------------------------------
+
+
+def _le_mapping(le: LabelEncoder) -> dict[Any, int]:
+    """Return ``{class -> int}`` mapping for a fitted LabelEncoder."""
+    return dict(zip(le.classes_, le.transform(le.classes_), strict=True))
+
+
+def _le_mapping_str(le: LabelEncoder) -> dict[str, int]:
+    """String-keyed variant for Polars `replace`."""
+    return {str(k): int(v) for k, v in zip(le.classes_, le.transform(le.classes_), strict=True)}
+
+
+def _build_polars_feature_exprs(
+    X: Any, cols: list[str], encoders: dict[str, Any], missing_code: Any
+) -> list[Any]:
+    import polars as pl
+
+    # `fill_null("nan")` mirrors the pandas path's `.astype(str)`, which turns
+    # NaN into the literal "nan" string that the fitted LabelEncoder learned a
+    # class for. Without this, polars nulls would always fall back to
+    # `missing_code` instead of the trained "nan" class id.
+    exprs: list[Any] = []
+    for col in cols:
+        if col in X.columns and col in encoders:
+            mapping = _le_mapping_str(encoders[col])
+            exprs.append(
+                pl.col(col)
+                .cast(pl.Utf8)
+                .fill_null("nan")
+                .replace_strict(mapping, default=missing_code)
+                .cast(pl.Int64)
+                .alias(col)
+            )
+    return exprs
+
+
+def _label_apply_polars(X: Any, y: Any, params: dict[str, Any]) -> tuple[Any, Any]:
+    import polars as pl
+
+    encoders: dict[str, Any] = params.get("encoders", {})
+    cols: list[str] | None = params.get("columns")
+    missing_code = params.get("missing_code", -1)
+
+    X_out = X.clone()
+    y_out = y.clone() if y is not None else None
+
+    if cols:
+        exprs = _build_polars_feature_exprs(X_out, cols, encoders, missing_code)
+        if exprs:
+            X_out = X_out.with_columns(exprs)
+
+    if y_out is not None and "__target__" in encoders:
+        mapping = _le_mapping_str(encoders["__target__"])
+        y_out = (
+            y_out.cast(pl.Utf8)
+            .fill_null("nan")
+            .replace_strict(mapping, default=missing_code)
+            .cast(pl.Int64)
+        )
+
+    return X_out, y_out
+
+
+def _label_apply_pandas(X: Any, y: Any, params: dict[str, Any]) -> tuple[Any, Any]:
+    encoders: dict[str, Any] = params.get("encoders", {})
+    cols: list[str] | None = params.get("columns")
+    missing_code = params.get("missing_code", -1)
+
+    X_out = X.copy()
+    y_out = y.copy() if y is not None else None
+
+    if cols:
+        for col in cols:
+            if col in X_out.columns and col in encoders:
+                mapping = _le_mapping(encoders[col])
+                # `.map()` returns float64 the moment any unseen value maps to
+                # NaN (even after `.fillna(missing_code)` the column stays
+                # float, since pandas never upcasts back to int) - explicit
+                # `.astype("int64")` matches the Polars path's `.cast(pl.Int64)`.
+                X_out[col] = (
+                    X_out[col].astype(str).map(mapping).fillna(missing_code).astype("int64")
+                )
+
+    if y_out is not None and "__target__" in encoders:
+        mapping = _le_mapping(encoders["__target__"])
+        y_out = y_out.astype(str).map(mapping).fillna(missing_code).astype("int64")
+
+    return X_out, y_out
+
+
+class LabelEncoderApplier(BaseApplier):
+    @apply_method
+    def apply(self, X: Any, y: Any, params: dict[str, Any]) -> Any:  # pylint: disable=arguments-differ
+        return apply_dual_engine(
+            (X, y) if y is not None else X,
+            params,
+            polars_func=_label_apply_polars,
+            pandas_func=_label_apply_pandas,
+        )
+
+
+# -----------------------------------------------------------------------------
+# Fit
+# -----------------------------------------------------------------------------
+
+
+def _y_to_str_array(y: Any) -> Any:
+    """Best-effort conversion of ``y`` to a 1-D string numpy array."""
+    if hasattr(y, "to_numpy"):
+        return y.to_numpy().astype(str)
+    return np.array(y).astype(str)
+
+
+def _fit_le_on_array(arr: Any) -> LabelEncoder:
+    le = LabelEncoder()
+    le.fit(arr)
+    return le
+
+
+def _polars_col_to_str_array(X: Any, col: str) -> Any:
+    import polars as pl
+
+    return X.select(pl.col(col).cast(pl.Utf8)).to_series().to_numpy()
+
+
+def _maybe_pull_y_polars(X: Any, y: Any, target_col: str | None) -> Any:
+    if y is not None or not target_col or target_col not in X.columns:
+        return y
+    return X.get_column(target_col)
+
+
+def _maybe_pull_y_pandas(X: Any, y: Any, target_col: str | None) -> Any:
+    if y is not None or not target_col or target_col not in X.columns:
+        return y
+    return X[target_col]
+
+
+def _maybe_fit_target(
+    y: Any, cols: list[str] | None, encoders: dict[str, Any], counts: dict[str, int]
+) -> None:
+    """Fit a LabelEncoder on ``y`` when columns is empty OR y's name is in cols.
+
+    Note: unlike its sibling encoders (Ordinal/OneHot/Target/Hash/Dummy), LabelEncoder
+    deliberately does NOT auto-detect feature columns when ``columns`` is empty/missing.
+    This mirrors sklearn's own convention: ``LabelEncoder`` is a 1-D label/target
+    transformer, while ``OrdinalEncoder`` is the intended tool for encoding multiple
+    feature columns. See ``_warn_if_no_encoders_fit`` for the no-op edge case this implies.
+    """
+    if y is None:
+        return
+    if cols:
+        y_name = getattr(y, "name", None)
+        if not (y_name and y_name in cols):
+            return
+    le = _fit_le_on_array(_y_to_str_array(y))
+    encoders["__target__"] = le
+    counts["__target__"] = len(le.classes_)
+
+
+def _fit_feature_encoders(
+    valid_cols: list[str],
+    column_to_array: Any,
+) -> tuple[dict[str, Any], dict[str, int]]:
+    """Fit one LabelEncoder per column. ``column_to_array(col) -> 1-D str array``."""
+    encoders: dict[str, Any] = {}
+    counts: dict[str, int] = {}
+    for col in valid_cols:
+        le = _fit_le_on_array(column_to_array(col))
+        encoders[col] = le
+        counts[col] = len(le.classes_)
+    return encoders, counts
+
+
+def _warn_if_no_encoders_fit(encoders: dict[str, Any], cols: list[str] | None, y: Any) -> None:
+    """Warn when fit produces zero encoders (silent no-op edge case).
+
+    This happens when no feature ``columns`` are configured and no target ``y`` is
+    available to fall back to -- the node would otherwise do nothing without any
+    feedback to the user.
+    """
+    if encoders:
+        return
+    logger.warning(
+        "LabelEncoder.fit produced no encoders: no feature 'columns' were configured "
+        "(cols=%r) and no target 'y' was available to encode. This node will be a "
+        "no-op. To encode feature columns, configure 'columns' explicitly or use "
+        "OrdinalEncoder instead.",
+        cols,
+    )
+
+
+def _build_label_artifact(
+    encoders: dict[str, Any],
+    cols: list[str] | None,
+    counts: dict[str, int],
+    config: dict[str, Any],
+) -> Mapping[str, Any]:
+    return {
+        "type": "label_encoder",
+        "encoders": encoders,
+        "columns": cols,
+        "classes_count": counts,
+        "missing_code": config.get("missing_code", -1),
+    }
+
+
+def _label_fit_polars(X: Any, y: Any, config: dict[str, Any]) -> Mapping[str, Any]:
+    y = _maybe_pull_y_polars(X, y, config.get("target_column"))
+    cols: list[str] | None = config.get("columns")
+    encoders: dict[str, Any] = {}
+    counts: dict[str, int] = {}
+
+    if cols:
+        valid = [c for c in cols if c in X.columns]
+        encoders, counts = _fit_feature_encoders(valid, lambda c: _polars_col_to_str_array(X, c))
+
+    _maybe_fit_target(y, cols, encoders, counts)
+    _warn_if_no_encoders_fit(encoders, cols, y)
+    return _build_label_artifact(encoders, cols, counts, config)
+
+
+def _label_fit_pandas(X: Any, y: Any, config: dict[str, Any]) -> Mapping[str, Any]:
+    y = _maybe_pull_y_pandas(X, y, config.get("target_column"))
+    cols: list[str] | None = config.get("columns")
+    encoders: dict[str, Any] = {}
+    counts: dict[str, int] = {}
+
+    if cols:
+        valid = [c for c in cols if c in X.columns]
+        encoders, counts = _fit_feature_encoders(valid, lambda c: X[c].astype(str))
+
+    _maybe_fit_target(y, cols, encoders, counts)
+    _warn_if_no_encoders_fit(encoders, cols, y)
+    return _build_label_artifact(encoders, cols, counts, config)
+
+
+@NodeRegistry.register("LabelEncoder", LabelEncoderApplier)
+@node_meta(
+    id="LabelEncoder",
+    name="Label Encoder",
+    category="Preprocessing",
+    description="Encode target labels with value between 0 and n_classes-1.",
+    params={"columns": [], "missing_code": -1},
+)
+class LabelEncoderCalculator(BaseCalculator):
+    def infer_output_schema(
+        self, input_schema: SkyulfSchema, config: dict[str, Any]
+    ) -> SkyulfSchema:
+        # Label encoding replaces categorical values with ints in place;
+        # column set is preserved.
+        return input_schema
+
+    @fit_method
+    def fit(self, X: Any, y: Any, config: dict[str, Any]) -> LabelEncoderArtifact:  # pylint: disable=arguments-differ
+        return cast(
+            LabelEncoderArtifact,
+            fit_dual_engine(
+                (X, y) if y is not None else X,
+                config,
+                polars_func=_label_fit_polars,
+                pandas_func=_label_fit_pandas,
+            ),
+        )
+
+
+__all__ = ["LabelEncoderApplier", "LabelEncoderCalculator"]

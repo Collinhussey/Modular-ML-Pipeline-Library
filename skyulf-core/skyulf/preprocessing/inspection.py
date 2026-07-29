@@ -1,0 +1,152 @@
+"""Inspection nodes (DatasetProfile, DataSnapshot).
+
+Both nodes are read-only; the appliers are pure passthroughs. Only the fits
+collect engine-specific summary statistics, so they route through
+:func:`fit_dual_engine`.
+"""
+
+from typing import Any, cast
+
+import pandas as pd
+
+from ..core.meta.decorators import node_meta
+from ..engines import SkyulfDataFrame
+from ..registry import NodeRegistry
+from ..utils import detect_numeric_columns
+from ._artifacts import DatasetProfileArtifact, DataSnapshotArtifact
+from ._schema import SkyulfSchema
+from .base import BaseApplier, BaseCalculator, fit_method
+from .dispatcher import fit_dual_engine
+
+# -----------------------------------------------------------------------------
+# DatasetProfile
+# -----------------------------------------------------------------------------
+
+
+def _extract_polars_numeric_stats(X: Any, numeric_cols: list) -> dict[str, dict[str, object]]:
+    """Convert Polars ``describe()`` output into a per-column stats dict."""
+    if not numeric_cols:
+        return {}
+    desc_df = X.select(numeric_cols).describe()
+    stats: dict[str, dict[str, object]] = {col: {} for col in numeric_cols}
+    for row in desc_df.to_dicts():
+        # Polars < 0.19 uses "describe", newer versions use "statistic".
+        metric = row.get("describe") or row.get("statistic")
+        if not metric:
+            continue
+        for col in numeric_cols:
+            if col in row:
+                stats[col][metric] = row[col]
+    return stats
+
+
+def _profile_fit_polars(X: Any, _y: Any, _config: dict[str, Any]) -> DatasetProfileArtifact:
+    import polars as pl
+
+    profile: dict[str, Any] = {
+        "rows": len(X),
+        "columns": len(X.columns),
+        "dtypes": {col: str(dtype) for col, dtype in zip(X.columns, X.dtypes, strict=True)},
+        "missing": {col: X[col].null_count() for col in X.columns},
+    }
+    numeric_cols = [
+        col
+        for col, dtype in zip(X.columns, X.dtypes, strict=True)
+        if dtype in (pl.Float64, pl.Float32, pl.Int64, pl.Int32)
+    ]
+    if numeric_cols:
+        profile["numeric_stats"] = _extract_polars_numeric_stats(X, numeric_cols)
+    return {"type": "dataset_profile", "profile": profile}
+
+
+def _profile_fit_pandas(X: Any, _y: Any, _config: dict[str, Any]) -> DatasetProfileArtifact:
+    profile: dict[str, Any] = {
+        "rows": len(X),
+        "columns": len(X.columns),
+        "dtypes": X.dtypes.astype(str).to_dict(),
+        "missing": X.isna().sum().to_dict(),
+    }
+    numeric_cols = detect_numeric_columns(X)
+    if numeric_cols:
+        profile["numeric_stats"] = X[numeric_cols].describe().to_dict()
+    return {"type": "dataset_profile", "profile": profile}
+
+
+class DatasetProfileApplier(BaseApplier):
+    def apply(
+        self,
+        df: pd.DataFrame | SkyulfDataFrame | tuple[Any, ...] | Any,
+        params: dict[str, Any],
+    ) -> Any:
+        # Inspection nodes do not modify data.
+        return df
+
+
+@NodeRegistry.register("DatasetProfile", DatasetProfileApplier)
+@node_meta(
+    id="DatasetProfile",
+    name="Dataset Profile",
+    category="Inspection",
+    description="Generate a statistical profile of the dataset.",
+    params={},
+)
+class DatasetProfileCalculator(BaseCalculator):
+    def infer_output_schema(
+        self, input_schema: SkyulfSchema, config: dict[str, Any]
+    ) -> SkyulfSchema:
+        # Inspection nodes are read-only; schema is unchanged.
+        return input_schema
+
+    @fit_method
+    def fit(self, X: Any, _y: Any, config: dict[str, Any]) -> DatasetProfileArtifact:  # pylint: disable=arguments-differ
+        return cast(
+            DatasetProfileArtifact,
+            fit_dual_engine(X, config, _profile_fit_polars, _profile_fit_pandas),
+        )
+
+
+# -----------------------------------------------------------------------------
+# DataSnapshot
+# -----------------------------------------------------------------------------
+
+
+def _snapshot_fit_polars(X: Any, _y: Any, config: dict[str, Any]) -> DataSnapshotArtifact:
+    n = config.get("n_rows", 5)
+    return {"type": "data_snapshot", "snapshot": X.head(n).to_dicts()}
+
+
+def _snapshot_fit_pandas(X: Any, _y: Any, config: dict[str, Any]) -> DataSnapshotArtifact:
+    n = config.get("n_rows", 5)
+    return {"type": "data_snapshot", "snapshot": X.head(n).to_dict(orient="records")}
+
+
+class DataSnapshotApplier(BaseApplier):
+    def apply(
+        self,
+        df: pd.DataFrame | SkyulfDataFrame | tuple[Any, ...] | Any,
+        params: dict[str, Any],
+    ) -> Any:
+        return df
+
+
+@NodeRegistry.register("DataSnapshot", DataSnapshotApplier)
+@node_meta(
+    id="DataSnapshot",
+    name="Data Snapshot",
+    category="Inspection",
+    description="Take a snapshot of the first N rows of the dataset.",
+    params={"n_rows": 5},
+)
+class DataSnapshotCalculator(BaseCalculator):
+    def infer_output_schema(
+        self, input_schema: SkyulfSchema, config: dict[str, Any]
+    ) -> SkyulfSchema:
+        # Inspection nodes are read-only; schema is unchanged.
+        return input_schema
+
+    @fit_method
+    def fit(self, X: Any, _y: Any, config: dict[str, Any]) -> DataSnapshotArtifact:  # pylint: disable=arguments-differ
+        return cast(
+            DataSnapshotArtifact,
+            fit_dual_engine(X, config, _snapshot_fit_polars, _snapshot_fit_pandas),
+        )

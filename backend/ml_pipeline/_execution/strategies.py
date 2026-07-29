@@ -1,0 +1,196 @@
+from abc import ABC, abstractmethod
+from datetime import UTC, datetime
+
+from sqlalchemy.orm import Session
+
+from backend.database.models import AdvancedTuningJob, BasicTrainingJob, MLJob
+from backend.ml_pipeline._execution.schemas import PipelineExecutionResult
+from backend.ml_pipeline._execution.summary import build_summary
+from backend.ml_pipeline.constants import StepType
+
+
+class JobStrategy(ABC):
+    """
+    Abstract base class for job execution strategies.
+    Encapsulates logic specific to different job types (Training, Tuning, etc.).
+    """
+
+    @abstractmethod
+    def get_job_model(self) -> type[MLJob]:
+        """Returns the SQLAlchemy model class for this job type."""
+
+    def get_job(self, session: Session, job_id: str) -> MLJob | None:
+        """Fetches the job from the database."""
+        return session.query(self.get_job_model()).filter(self.get_job_model().id == job_id).first()
+
+    @abstractmethod
+    def get_initial_log(self, job: MLJob) -> str:
+        """Returns the initial log message for the job."""
+
+    def _collect_node_timings(self, result: PipelineExecutionResult) -> list[dict]:
+        """Roll up per-node execution times, surfacing the same slow-step info
+        the engine already collected for the Top-N slowest nodes admin view.
+        """
+        node_timings = []
+        for node_res in result.node_results.values():
+            if node_res.execution_time is None:
+                continue
+            node_timings.append(
+                {
+                    "node_id": node_res.node_id,
+                    "step_type": node_res.step_type or "unknown",
+                    "execution_time": float(node_res.execution_time),
+                    "status": node_res.status,
+                }
+            )
+        return node_timings
+
+    def _collect_dropped_columns(self, result: PipelineExecutionResult) -> list:
+        """Collect and de-duplicate dropped columns reported across all nodes' metrics."""
+        all_dropped_columns = []
+        for node_res in result.node_results.values():
+            if node_res.metrics and "dropped_columns" in node_res.metrics:
+                cols = node_res.metrics["dropped_columns"]
+                if isinstance(cols, list):
+                    all_dropped_columns.extend(cols)
+
+        if all_dropped_columns:
+            return list(set(all_dropped_columns))
+        return all_dropped_columns
+
+    def _resolve_job_summary(self, job: MLJob, last_result, final_metrics: dict) -> str | None:
+        """Resolve the one-line card summary for the trainer/tuner job.
+
+        The engine builds `metadata.summary` for every node, but trainer/tuner
+        jobs run via Celery and only `job.metrics` is persisted to the DB —
+        the per-node metadata never reaches the FE store. Forwarding the
+        already-computed summary here keeps the trainer card in sync with the
+        rest of the canvas after `/pipeline/run`. Falls back to rebuilding
+        from this job's own metrics so even legacy runs (where the engine
+        didn't stamp metadata) still render a card line.
+        """
+        summary = (last_result.metadata or {}).get("summary") if last_result.metadata else None
+        if not summary:
+            step_type = getattr(job, "step_type", None) or "training"
+            try:
+                summary = build_summary(
+                    step_type=step_type,
+                    output=None,
+                    metrics=final_metrics,
+                )
+            except Exception:
+                summary = None
+        return summary
+
+    def handle_success(self, job: MLJob, result: PipelineExecutionResult) -> None:
+        """
+        Updates the job with results from a successful pipeline execution.
+        Base implementation handles common metrics.
+        """
+        # Extract metrics from the last node if available
+        if result.node_results:
+            last_node_id = list(result.node_results.keys())[-1]
+            last_result = result.node_results[last_node_id]
+
+            final_metrics = last_result.metrics.copy() if last_result.metrics else {}
+
+            # Per-node execution-time roll-up — surfaces the same slow-step
+            # info the engine already collected, without re-instrumenting.
+            # (Top-N slowest nodes admin view) reads this off completed
+            # jobs to aggregate workspace-wide; if missing the page just
+            # shows an empty state for legacy jobs.
+            node_timings = self._collect_node_timings(result)
+            if node_timings:
+                final_metrics["node_timings"] = node_timings
+
+            # Collect dropped columns from all nodes
+            all_dropped_columns = self._collect_dropped_columns(result)
+            if all_dropped_columns:
+                final_metrics["dropped_columns"] = all_dropped_columns
+
+            # Stamp a one-line summary the canvas can render on the
+            # trainer node card.
+            summary = self._resolve_job_summary(job, last_result, final_metrics)
+            if summary:
+                final_metrics["summary"] = summary
+
+            job.metrics = final_metrics
+
+    def handle_failure(self, job: MLJob, error_msg: str) -> None:
+        """Updates the job with failure information."""
+        job.status = "failed"
+        job.error_message = error_msg
+        job.finished_at = datetime.now(UTC)
+
+
+class BasicTrainingStrategy(JobStrategy):
+    def get_job_model(self) -> type[MLJob]:
+        return BasicTrainingJob
+
+    def get_initial_log(self, job: MLJob) -> str:
+        timestamp = datetime.now().strftime("%H:%M:%S")
+        # Cast to BasicTrainingJob to access specific fields if needed,
+        # though 'version' is on the model
+        version = getattr(job, "version", "unknown")
+        return f"[{timestamp}] Training Job Version: {version}"
+
+
+class AdvancedTuningStrategy(JobStrategy):
+    def get_job_model(self) -> type[MLJob]:
+        return AdvancedTuningJob
+
+    def get_initial_log(self, job: MLJob) -> str:
+        timestamp = datetime.now().strftime("%H:%M:%S")
+        run_number = getattr(job, "run_number", "unknown")
+        return f"[{timestamp}] Tuning Job Run: {run_number}"
+
+    def handle_success(self, job: MLJob, result: PipelineExecutionResult) -> None:
+        # Call base to set standard metrics
+        super().handle_success(job, result)
+
+        # Add tuning-specific fields
+        if job.metrics:
+            if "best_params" in job.metrics:
+                job.best_params = job.metrics["best_params"]
+            if "best_score" in job.metrics:
+                job.best_score = job.metrics["best_score"]
+            if "trials" in job.metrics:
+                job.results = job.metrics["trials"]
+            if job.metrics.get("scoring_metric"):
+                job.scoring = job.metrics["scoring_metric"]
+
+
+class JobStrategyFactory:
+    _strategies: dict[str, JobStrategy] = {
+        StepType.BASIC_TRAINING: BasicTrainingStrategy(),
+        StepType.ADVANCED_TUNING: AdvancedTuningStrategy(),
+        # Add more strategies here as needed
+    }
+
+    @classmethod
+    def get_strategy(cls, job_type: str) -> JobStrategy:
+        """Returns the strategy for the given job type."""
+        if job_type in cls._strategies:
+            return cls._strategies[job_type]
+        raise ValueError(f"Unknown job type: {job_type}")
+
+    @classmethod
+    def get_strategy_by_job(cls, job: MLJob) -> JobStrategy:
+        if isinstance(job, BasicTrainingJob):
+            return cls._strategies[StepType.BASIC_TRAINING]
+        elif isinstance(job, AdvancedTuningJob):
+            return cls._strategies[StepType.ADVANCED_TUNING]
+        else:
+            raise ValueError(f"Unknown job type: {type(job)}")
+
+    @classmethod
+    def find_job(cls, session: Session, job_id: str) -> tuple[MLJob | None, JobStrategy | None]:
+        """
+        Tries to find the job in all known tables.
+        Returns (job, strategy) or (None, None).
+        """
+        for strategy in cls._strategies.values():
+            job = strategy.get_job(session, job_id)
+            if job:
+                return job, strategy
+        return None, None

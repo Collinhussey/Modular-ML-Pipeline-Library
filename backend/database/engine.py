@@ -1,0 +1,247 @@
+"""
+Async Database Engine for FastAPI
+
+This module provides async database connectivity using SQLAlchemy 2.0+
+with support for the same databases as the Flask version (SQLite, PostgreSQL).
+"""
+
+import logging
+from collections.abc import AsyncGenerator
+
+from sqlalchemy import create_engine
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+from sqlalchemy.orm import declarative_base, sessionmaker
+from sqlalchemy.pool import StaticPool
+
+try:
+    # Avoid mutating sys.path here which is
+    # brittle and hides import problems.
+    from backend.config import get_settings
+except ImportError as exc:
+    raise ImportError(
+        "Could not import 'core.config'. Ensure you're running the project as a package (python -m <package>) "
+        "or that the project root is on PYTHONPATH. Original error: " + str(exc)
+    ) from exc
+
+logger = logging.getLogger(__name__)
+
+# Global database engine and session factory
+async_engine: AsyncEngine | None = None
+async_session_factory: async_sessionmaker | None = None
+
+# Sync database engine and session factory for compatibility
+sync_engine = None
+sync_session_factory = None
+
+# Base class for SQLAlchemy models
+Base = declarative_base()
+
+
+async def init_db() -> None:
+    """
+    Initialize async database connections.
+    Sets up the global engine and session factory.
+    """
+    global async_engine, async_session_factory, sync_engine, sync_session_factory
+
+    settings = get_settings()
+
+    # Configure async engine based on database URL
+    if settings.DATABASE_URL.startswith("sqlite"):
+        # SQLite async configuration
+        async_engine = create_async_engine(
+            settings.DATABASE_URL,
+            echo=settings.DB_ECHO,
+            future=True,
+            # SQLite specific settings for async
+            poolclass=StaticPool,
+            connect_args={
+                "check_same_thread": False,
+                # Enable WAL mode for better concurrency
+                "timeout": 30,
+                "isolation_level": None,
+            },
+        )
+    else:
+        # PostgreSQL async configuration
+        async_engine = create_async_engine(
+            settings.DATABASE_URL,
+            echo=settings.DB_ECHO,
+            future=True,
+            pool_size=settings.DB_POOL_SIZE,
+            max_overflow=settings.DB_MAX_OVERFLOW,
+            pool_pre_ping=True,
+            pool_recycle=3600,  # Recycle connections after 1 hour
+        )
+
+    # Create session factory
+    async_session_factory = async_sessionmaker(
+        bind=async_engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+        autoflush=True,
+        autocommit=False,
+    )
+
+    # Setup sync database for compatibility (convert async URL to sync)
+    if settings.DATABASE_URL.startswith("sqlite+aiosqlite://"):
+        sync_url = settings.DATABASE_URL.replace("sqlite+aiosqlite://", "sqlite://")
+    else:
+        sync_url = settings.DATABASE_URL.replace("postgresql+asyncpg://", "postgresql+psycopg2://")
+
+    sync_engine = create_engine(sync_url, echo=settings.DB_ECHO)
+    sync_session_factory = sessionmaker(bind=sync_engine)
+
+    logger.info(f"✅ Database engine initialized: {settings.DATABASE_URL.split('://')[0]}")
+
+
+async def close_db() -> None:
+    """Close database connections and cleanup."""
+    global async_engine, async_session_factory, sync_engine, sync_session_factory
+
+    if async_engine:
+        await async_engine.dispose()
+        logger.info("✅ Async database connections closed")
+
+    if sync_engine:
+        sync_engine.dispose()
+        logger.info("✅ Sync database connections closed")
+
+    async_engine = None
+    async_session_factory = None
+    sync_engine = None
+    sync_session_factory = None
+
+
+async def get_async_session() -> AsyncGenerator[AsyncSession, None]:
+    """
+    Get async database session for dependency injection.
+
+    Yields:
+        AsyncSession: Database session for async operations
+    """
+    if not async_session_factory:
+        raise RuntimeError("Database not initialized. Call init_db() first.")
+
+    async with async_session_factory() as session:
+        try:
+            yield session
+        except Exception:
+            await session.rollback()
+            raise
+        finally:
+            await session.close()
+
+
+def get_db():
+    """
+    Get sync database session for dependency injection.
+    Compatible with non-async operations.
+
+    Yields:
+        Session: Database session for sync operations
+    """
+    if not sync_session_factory:
+        raise RuntimeError("Database not initialized. Call init_db() first.")
+
+    session = sync_session_factory()
+    try:
+        yield session
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
+def get_engine() -> AsyncEngine:
+    """Get the global async engine instance."""
+    if not async_engine:
+        raise RuntimeError("Database not initialized. Call init_db() first.")
+    return async_engine
+
+
+async def create_tables() -> None:
+    """Create database tables from SQLAlchemy models."""
+    if not async_engine:
+        raise RuntimeError("Database not initialized. Call init_db() first.")
+
+    async with async_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    # Run lightweight migrations for columns added after initial schema
+    await _run_migrations()
+
+    logger.info("✅ Database tables created/updated")
+
+
+async def _run_migrations() -> None:
+    """Apply incremental schema migrations for columns added after initial table creation.
+
+    ``Base.metadata.create_all`` only creates *new* tables — it never ALTERs
+    existing ones.  When a column is added to a model, append an entry to the
+    ``_MIGRATIONS`` list below so that existing databases are patched on the
+    next startup.
+
+    Each statement is executed inside its own try/except so that:
+    * Fresh databases (column already exists via create_all) skip silently.
+    * Repeated startups are idempotent.
+
+    HOW TO ADD A FUTURE MIGRATION:
+        1. Add the column to the SQLAlchemy model as usual.
+        2. Append one tuple per table to ``_MIGRATIONS``:
+           ("0.X.Y", "ALTER TABLE <table> ADD COLUMN <col> <TYPE>")
+        3. Restart — done.
+    """
+    if not async_engine:
+        return
+
+    from sqlalchemy import text
+
+    _MIGRATIONS: list[tuple[str, str]] = [
+        # v0.5.0 — Promote Winner
+        ("0.5.0", "ALTER TABLE basic_training_jobs ADD COLUMN promoted_at DATETIME"),
+        ("0.5.0", "ALTER TABLE advanced_tuning_jobs ADD COLUMN promoted_at DATETIME"),
+    ]
+
+    applied = 0
+    for version, ddl in _MIGRATIONS:
+        try:
+            # Each migration runs in its own transaction so that a "column
+            # already exists" error on PostgreSQL does not abort the whole
+            # batch and crash startup.
+            async with async_engine.begin() as conn:
+                await conn.execute(text(ddl))
+            applied += 1
+            logger.info("Migration [%s] applied: %s", version, ddl)
+        except Exception:
+            pass  # nosec B110 - Column already exists — idempotent migration, safe to skip
+
+    if applied:
+        logger.info("✅ %d migration(s) applied", applied)
+
+
+async def health_check() -> bool:
+    """
+    Check database connectivity for health checks.
+
+    Returns:
+        bool: True if database is accessible, False otherwise
+    """
+    if not async_engine:
+        return False
+
+    try:
+        from sqlalchemy import text
+
+        async with async_engine.begin() as conn:
+            await conn.execute(text("SELECT 1"))
+        return True
+    except Exception as e:
+        logger.error(f"Database health check failed: {e}")
+        return False
